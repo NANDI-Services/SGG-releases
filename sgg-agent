@@ -10,7 +10,8 @@
 #
 # Flujo (§8): lock → decisión → journal → pull (sin tocar .env) → timestamp
 # del server + backup incr → bump .env → up --wait → health profundo →
-# report; si falla: rollback con PITR (§10) y report DESPUÉS del restore.
+# report; si falla: rollback (PITR sólo si hubo migraciones nuevas, §10) y
+# report DESPUÉS del rollback.
 # ============================================================================
 set -uo pipefail
 
@@ -153,6 +154,16 @@ if ! docker compose exec -T db su -s /bin/sh postgres \
   exit 0
 fi
 
+# Filas de `_prisma_migrations`, incluidas las fallidas (Prisma inserta la fila
+# ANTES de aplicar). Si en el rollback el conteo no cambió, el schema sigue
+# siendo el de ${FROM} y no hace falta PITR (ver rollback()).
+migrations_count() {
+  docker compose exec -T db su -s /bin/sh postgres \
+    -c 'psql -h /var/run/postgresql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT count(*) FROM _prisma_migrations"' \
+    2>/dev/null | tr -d '\r ' || true
+}
+M0=$(migrations_count)
+
 # --- 6. recién acá se persiste el tag nuevo ---------------------------------
 sed -i "s/^SGG_VERSION=.*/SGG_VERSION=\"${TO}\"/" .env
 
@@ -189,28 +200,37 @@ wait_healthy() { # $1=segundos
   return 1
 }
 
-# --- 10. rollback: PITR al instante previo + report DESPUÉS (§10) -----------
+# --- 10. rollback + report DESPUÉS (§10) ------------------------------------
+# Con migraciones nuevas (o si no se pudo contar): PITR al instante previo.
+# Sin migraciones nuevas el schema es el de ${FROM}: alcanza con volver las
+# imágenes, y se conserva lo que se cargó mientras la versión nueva estuvo
+# atendiendo (hasta HEALTH_TIMEOUT, con «Actualizar ahora» en pleno día).
 rollback() { # $1=failedStep
-  local step="$1" pitr="false"
+  local step="$1" pitr="false" m1
   journal rollback_start "volviendo a ${FROM} (fallo en ${step})"
   sed -i "s/^SGG_VERSION=.*/SGG_VERSION=\"${FROM}\"/" .env
-  docker compose stop api web migrations || true
-  docker compose stop db || true
-  # --target-action=promote: sin esto Postgres queda standby/read-only y
-  # hasta el login falla (refreshToken.create es un INSERT). Ver
-  # docs/ops/restore-pitr.md.
-  if docker compose run --rm --no-deps -e PG_ENTRYPOINT_SKIP_POSTGRES=1 db \
-    su -s /bin/sh postgres \
-    -c "pgbackrest --stanza=sgg --type=time --target='${T}' --target-action=promote --delta restore"; then
-    pitr="true"
+  m1=$(migrations_count)
+  if [[ "$M0" =~ ^[0-9]+$ && "$m1" == "$M0" ]]; then
+    journal rollback_no_pitr "sin migraciones nuevas (${M0}): la base se conserva"
   else
-    journal rollback_failed "pgbackrest restore fallo — intervención manual (sgg restore-pitr)"
+    docker compose stop api web migrations || true
+    docker compose stop db || true
+    # --target-action=promote: sin esto Postgres queda standby/read-only y
+    # hasta el login falla (refreshToken.create es un INSERT). Ver
+    # docs/ops/restore-pitr.md.
+    if docker compose run --rm --no-deps -e PG_ENTRYPOINT_SKIP_POSTGRES=1 db \
+      su -s /bin/sh postgres \
+      -c "pgbackrest --stanza=sgg --type=time --target='${T}' --target-action=promote --delta restore"; then
+      pitr="true"
+    else
+      journal rollback_failed "pgbackrest restore fallo — intervención manual (sgg restore-pitr)"
+    fi
+    docker compose up -d db || true
+    for _ in $(seq 1 30); do
+      docker compose ps --format json db 2>/dev/null | grep -q '"Health":"healthy"' && break
+      sleep 2
+    done
   fi
-  docker compose up -d db || true
-  for _ in $(seq 1 30); do
-    docker compose ps --format json db 2>/dev/null | grep -q '"Health":"healthy"' && break
-    sleep 2
-  done
   docker compose up -d --wait || true
   if wait_healthy 120; then
     journal rolled_back "sistema restaurado en ${FROM} (pitr=${pitr})"
