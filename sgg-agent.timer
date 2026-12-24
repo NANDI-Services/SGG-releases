@@ -1,11 +1,13 @@
 [Unit]
-Description=SGG auto-update agent (cada 5 min)
+Description=SGG auto-update agent (cada minuto)
 
 [Timer]
-OnCalendar=*:00/5
+OnCalendar=*:*:00
+# El default de systemd puede correr cada disparo hasta un minuto.
+AccuracySec=1s
 # Recupera la corrida perdida si la VM estuvo apagada (§4.2 del plan).
 Persistent=true
-RandomizedDelaySec=60
+RandomizedDelaySec=5
 
 [Install]
 WantedBy=timers.target
